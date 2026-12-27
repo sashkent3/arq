@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from signal import Signals
-from time import time
+from time import monotonic, time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union, cast
+from uuid import uuid4
 
 from redis.exceptions import ResponseError, WatchError
 
@@ -23,6 +24,7 @@ from .constants import (
     expires_extra_ms,
     health_check_key_suffix,
     in_progress_key_prefix,
+    in_progress_ttl_ms,
     job_key_prefix,
     keep_cronjob_progress,
     result_key_prefix,
@@ -272,8 +274,11 @@ class Worker:
             self.loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self.loop)
         self.ctx = ctx or {}
-        max_timeout = max(f.timeout_s or self.job_timeout_s for f in self.functions.values())
-        self.in_progress_timeout_s = (max_timeout or 0) + 10
+        # stored in the "in_progress" keys of the jobs this worker is running
+        self.worker_id = uuid4().hex.encode()
+        self._last_renewal: float = 0
+        # jobs which are now up to another worker, this worker must not touch their redis keys
+        self.lost_jobs: Set[str] = set()
         self.jobs_complete = 0
         self.jobs_retried = 0
         self.jobs_failed = 0
@@ -366,6 +371,9 @@ class Worker:
 
             if self.burst:
                 if 0 <= self.max_burst_jobs <= self._jobs_started():
+                    if not all(t.done() for t in self.tasks.values()):
+                        # keep polling to renew the "in_progress" keys
+                        continue
                     await asyncio.gather(*self.tasks.values())
                     return None
                 queued_jobs = await self.pool.zcard(self.queue_name)
@@ -378,6 +386,8 @@ class Worker:
         Get ids of pending jobs from the main queue sorted-set data structure and start those jobs, remove
         any finished tasks from self.tasks.
         """
+        await self._renew_in_progress()
+
         count = self.queue_read_limit
         if self.burst and self.max_burst_jobs >= 0:
             burst_jobs_remaining = self.max_burst_jobs - self._jobs_started()
@@ -403,6 +413,28 @@ class Worker:
                 t.result()
 
         await self.heart_beat()
+
+    async def _renew_in_progress(self) -> None:
+        """
+        Extend the "in_progress" keys of running jobs. Cancel jobs whose key expired or was taken by another worker,
+        that can only happen if this worker was stuck for longer than in_progress_ttl_ms.
+        """
+        # monotonic since a system clock change must not delay the renewal
+        if not self.job_tasks or monotonic() - self._last_renewal < in_progress_ttl_ms / 1000 / 4:
+            return
+        self._last_renewal = monotonic()
+
+        job_ids = list(self.job_tasks)
+        owners = await self.pool.mget([in_progress_key_prefix + job_id for job_id in job_ids])
+        async with self.pool.pipeline(transaction=False) as pipe:
+            for job_id, owner in zip(job_ids, owners):
+                if owner == self.worker_id:
+                    pipe.pexpire(in_progress_key_prefix + job_id, in_progress_ttl_ms)
+                elif job_id in self.job_tasks:
+                    logger.warning('job %s lost by this worker, cancelling it', job_id)
+                    self.lost_jobs.add(job_id)
+                    self.job_tasks[job_id].cancel()
+            await pipe.execute()
 
     async def _cancel_aborted_jobs(self) -> None:
         """
@@ -437,6 +469,11 @@ class Worker:
         For each job id, get the job definition, check it's not running and start it in a task
         """
         for job_id_b in job_ids:
+            job_id = job_id_b.decode()
+            if job_id in self.tasks:
+                # already running here, its "in_progress" key might have expired
+                continue
+
             await self.sem.acquire()
 
             if self.job_counter >= self.max_jobs:
@@ -445,7 +482,6 @@ class Worker:
 
             self.job_counter = self.job_counter + 1
 
-            job_id = job_id_b.decode()
             in_progress_key = in_progress_key_prefix + job_id
             async with self.pool.pipeline(transaction=True) as pipe:
                 await pipe.watch(in_progress_key)
@@ -461,7 +497,7 @@ class Worker:
                     continue
 
                 pipe.multi()
-                pipe.psetex(in_progress_key, int(self.in_progress_timeout_s * 1000), b'1')
+                pipe.psetex(in_progress_key, in_progress_ttl_ms, self.worker_id)
                 try:
                     await pipe.execute()
                 except (ResponseError, WatchError):
@@ -688,6 +724,10 @@ class Worker:
         incr_score: Optional[int],
         keep_in_progress: Optional[float],
     ) -> None:
+        if job_id in self.lost_jobs:
+            self.lost_jobs.remove(job_id)
+            return
+
         async with self.pool.pipeline(transaction=True) as tr:
             delete_keys = []
             in_progress_key = in_progress_key_prefix + job_id

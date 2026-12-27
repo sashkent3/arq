@@ -1184,3 +1184,18 @@ async def test_enqueue_keeps_abort_request_of_running_job(arq_redis: ArqRedis, j
 
     assert await arq_redis.enqueue_job('foobar', _job_id='testing') is None
     assert await arq_redis.zscore(abort_jobs_ss, 'testing') is not None
+
+
+@pytest.mark.parametrize('lost', [False, True])
+async def test_renew_in_progress(arq_redis: ArqRedis, worker, lost: bool):
+    key = in_progress_key_prefix + 'testing'
+    worker: Worker = worker(functions=[func(asyncio.sleep, name='sleep')])
+    task = worker.job_tasks['testing'] = asyncio.create_task(asyncio.sleep(10))
+    await arq_redis.set(key, b'other' if lost else worker.worker_id, px=5_000)
+
+    await worker._renew_in_progress()
+    await asyncio.wait([task], timeout=0.01)
+
+    assert task.cancelled() is lost
+    assert (await arq_redis.pttl(key) > 5_000) is not lost
+    task.cancel()
