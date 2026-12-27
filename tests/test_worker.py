@@ -12,8 +12,17 @@ import pytest
 import redis.exceptions
 
 from arq.connections import ArqRedis, RedisSettings
-from arq.constants import abort_jobs_ss, default_queue_name, expires_extra_ms, health_check_key_suffix, job_key_prefix
+from arq.constants import (
+    abort_job_max_age,
+    abort_jobs_ss,
+    default_queue_name,
+    expires_extra_ms,
+    health_check_key_suffix,
+    in_progress_key_prefix,
+    job_key_prefix,
+)
 from arq.jobs import Job, JobStatus
+from arq.utils import timestamp_ms
 from arq.worker import (
     FailedJobs,
     JobExecutionFailed,
@@ -1136,3 +1145,42 @@ async def test_worker_crash(mocker, worker, exception_thrown):
     finally:
         # stop patch to allow worker cleanup
         p.stop()
+
+
+async def test_abort_request_survives_other_workers(arq_redis: ArqRedis, worker):
+    """
+    A worker which isn't running the job must leave the abort request for the worker which is.
+    """
+    now = timestamp_ms()
+    await arq_redis.zadd(abort_jobs_ss, {'recent': now - 1_000, 'old': now - abort_job_max_age - 1_000})
+
+    other_worker: Worker = worker(functions=[foobar], allow_abort_jobs=True)
+    await other_worker._cancel_aborted_jobs()
+
+    assert await arq_redis.zrange(abort_jobs_ss, 0, -1) == [b'recent']
+
+
+async def test_enqueue_clears_leftover_abort_request(arq_redis: ArqRedis, worker):
+    await arq_redis.zadd(abort_jobs_ss, {'testing': timestamp_ms()})
+
+    job = await arq_redis.enqueue_job('foobar', _job_id='testing')
+    assert job is not None
+    assert await arq_redis.zscore(abort_jobs_ss, 'testing') is None
+
+    worker: Worker = worker(functions=[foobar], allow_abort_jobs=True)
+    await worker.main()
+    assert worker.jobs_complete == 1
+    assert worker.jobs_failed == 0
+    assert await job.result() == 42
+
+
+@pytest.mark.parametrize('job_data_expired', [False, True])
+async def test_enqueue_keeps_abort_request_of_running_job(arq_redis: ArqRedis, job_data_expired: bool):
+    await arq_redis.enqueue_job('foobar', _job_id='testing')
+    await arq_redis.set(in_progress_key_prefix + 'testing', b'1')
+    if job_data_expired:
+        await arq_redis.delete(job_key_prefix + 'testing')
+    await arq_redis.zadd(abort_jobs_ss, {'testing': timestamp_ms()})
+
+    assert await arq_redis.enqueue_job('foobar', _job_id='testing') is None
+    assert await arq_redis.zscore(abort_jobs_ss, 'testing') is not None

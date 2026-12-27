@@ -4,8 +4,10 @@ in_progress_key_prefix = 'arq:in-progress:'
 result_key_prefix = 'arq:result:'
 retry_key_prefix = 'arq:retry:'
 abort_jobs_ss = 'arq:abort'
-# age of items in the abort_key sorted set after which they're deleted
-abort_job_max_age = 60
+# age of items in the abort_key sorted set after which they're deleted, 1 minute in ms
+# the set is shared by all workers, so this has to be much longer than the poll delay of any of them, otherwise
+# a worker can delete an abort request before the worker running the job has seen it
+abort_job_max_age = 60_000
 health_check_key_suffix = ':health-check'
 # how long to keep the "in_progress" key after a cron job ends to prevent the job duplication
 # this can be a long time since each cron job has an ID that is unique for the intended execution time

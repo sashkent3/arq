@@ -13,7 +13,14 @@ from redis.asyncio.retry import Retry
 from redis.asyncio.sentinel import Sentinel
 from redis.exceptions import RedisError, WatchError
 
-from .constants import default_queue_name, expires_extra_ms, job_key_prefix, result_key_prefix
+from .constants import (
+    abort_jobs_ss,
+    default_queue_name,
+    expires_extra_ms,
+    in_progress_key_prefix,
+    job_key_prefix,
+    result_key_prefix,
+)
 from .jobs import Deserializer, Job, JobDef, JobResult, Serializer, deserialize_job, serialize_job
 from .utils import timestamp_ms, to_ms, to_unix_ms
 
@@ -141,12 +148,13 @@ class ArqRedis(BaseRedis):
             defaults to 24 hours plus deferring time, if any
         :param _job_try: useful when re-enqueueing jobs within a job
         :param kwargs: any keyword arguments to pass to the function
-        :return: :class:`arq.jobs.Job` instance or ``None`` if a job with this ID already exists
+        :return: :class:`arq.jobs.Job` instance or ``None`` if a job with this ID already exists or is still running
         """
         if _queue_name is None:
             _queue_name = self.default_queue_name
         job_id = _job_id or uuid4().hex
         job_key = job_key_prefix + job_id
+        in_progress_key = in_progress_key_prefix + job_id
         if _defer_until and _defer_by:
             raise RuntimeError("use either 'defer_until' or 'defer_by' or neither, not both")
 
@@ -154,8 +162,9 @@ class ArqRedis(BaseRedis):
         expires_ms = to_ms(_expires)
 
         async with self.pipeline(transaction=True) as pipe:
-            await pipe.watch(job_key)
-            if await pipe.exists(job_key, result_key_prefix + job_id):
+            await pipe.watch(job_key, in_progress_key)
+            # job_key can expire while the job is still running, so in_progress_key has to be checked too
+            if await pipe.exists(job_key, result_key_prefix + job_id, in_progress_key):
                 await pipe.reset()
                 return None
 
@@ -173,6 +182,8 @@ class ArqRedis(BaseRedis):
             pipe.multi()
             pipe.psetex(job_key, expires_ms, job)
             pipe.zadd(_queue_name, {job_id: score})
+            # no job with this ID exists, so any abort request for it is a leftover and must not abort the new job
+            pipe.zrem(abort_jobs_ss, job_id)
             try:
                 await pipe.execute()
             except WatchError:
